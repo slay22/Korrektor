@@ -11,6 +11,8 @@ final class AppController {
     /// came from themselves.
     var windowOpener: (@MainActor () -> Void)?
 
+    private var selectionTask: Task<Void, Never>?
+
     private init() {}
 
     func start() {
@@ -75,13 +77,19 @@ final class AppController {
             return
         }
 
+        guard selectionTask == nil else {
+            HUD.shared.show("Still correcting the last selection …", style: .working)
+            return
+        }
+
         let corrector = SelectionCorrector(
             options: settings.proofreadingOptions,
             mode: settings.mode,
             clipboardFallback: settings.clipboardFallback
         )
 
-        Task { @MainActor in
+        selectionTask = Task { @MainActor [weak self] in
+            defer { self?.selectionTask = nil }
             HUD.shared.show("Correcting …", style: .working)
             let outcome = await corrector.run { progress in
                 Task { @MainActor in
@@ -96,7 +104,7 @@ final class AppController {
                 AccessibilityAccess.openSystemSettings()
             case .failed(let message):
                 HUD.shared.show(message, style: .failure)
-            case .nothingSelected, .secureField:
+            case .nothingSelected, .secureField, .selectionChanged:
                 HUD.shared.show(outcome.message, style: .failure)
             case .replaced, .copied:
                 HUD.shared.show(outcome.message, style: .success)

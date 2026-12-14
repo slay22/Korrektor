@@ -310,3 +310,385 @@ struct HotkeyRecordingSessionTests {
         #expect(!session.isActive)
     }
 }
+
+// MARK: - Clipboard
+
+@Suite("Clipboard")
+struct ClipboardTests {
+
+    @Test("Snapshot copies multi-type pasteboard items into independent instances")
+    func snapshotCopiesMultiTypeItems() {
+        let item = NSPasteboardItem()
+        item.setString("Original text", forType: .string)
+        item.setData(Data("<b>Original</b>".utf8), forType: .html)
+
+        let copied = Clipboard.copyItems([item])
+        #expect(copied.count == 1)
+        #expect(copied[0] !== item)
+        #expect(copied[0].string(forType: .string) == "Original text")
+        #expect(copied[0].data(forType: .html) == Data("<b>Original</b>".utf8))
+    }
+
+    @Test("Snapshot skips empty pasteboard items")
+    func snapshotSkipsEmptyItems() {
+        let empty = NSPasteboardItem()
+        let copied = Clipboard.copyItems([empty])
+        #expect(copied.isEmpty)
+    }
+}
+
+// MARK: - Proofreader Pipeline
+
+private actor MockProofreadingClient: ProofreadingClient {
+    let contextSize = 8192
+    private(set) var requests: [String] = []
+    private let handler: @Sendable (String, String, Int) throws -> String
+
+    init(handler: @escaping @Sendable (String, String, Int) throws -> String) {
+        self.handler = handler
+    }
+
+    nonisolated func supportsLocale(_ locale: Locale) -> Bool { true }
+
+    func tokenCount(for text: String) async -> Int {
+        max(1, text.count / 4)
+    }
+
+    func respond(to prompt: String, instructions: String) async throws -> String {
+        let index = requests.count
+        requests.append(prompt)
+        return try handler(prompt, instructions, index)
+    }
+}
+
+private func extractBody(from prompt: String) -> String {
+    guard let start = prompt.range(of: "<<<\n"),
+          let end = prompt.range(of: "\n>>>", range: start.upperBound..<prompt.endIndex) else {
+        return prompt
+    }
+    return String(prompt[start.upperBound..<end.lowerBound])
+}
+
+@Suite("ProofreaderPipeline")
+struct ProofreaderPipelineTests {
+
+    @Test("Oversized paragraph pieces stay isolated and do not trigger paragraph fallback")
+    func oversizedParagraphDoesNotTriggerFallback() async throws {
+        let sentence = "Das ist ein ziemlich langer Beispielsatz mit genug Wörtern. "
+        let longParagraph = String(repeating: sentence, count: 16)
+        let input = "Kurz davor.\n\n\(longParagraph)\n\nKurz danach."
+
+        let client = MockProofreadingClient { prompt, _, _ in
+            extractBody(from: prompt).replacingOccurrences(of: "Beispielsatz", with: "Mustersatz")
+        }
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german), maximumTokensPerChunk: 100),
+            client: client
+        )
+
+        let result = try await proofreader.proofread(input)
+        #expect(result.text.contains("Mustersatz"))
+        #expect(!result.warnings.contains { $0.contains("paragraph structure") })
+        #expect(result.text.hasPrefix("Kurz davor.\n\n"))
+        #expect(result.text.hasSuffix("\n\nKurz danach."))
+    }
+
+    @Test("Context overflow on a multi-paragraph chunk halves and succeeds")
+    func contextOverflowHalvesChunk() async throws {
+        let input = "Erster Absatz.\n\nZweiter Absatz."
+        let client = MockProofreadingClient { prompt, _, _ in
+            let body = extractBody(from: prompt)
+            if body.contains("Erster") && body.contains("Zweiter") {
+                throw ModelFailure.contextSizeExceeded
+            }
+            return body.replacingOccurrences(of: "Absatz", with: "Satz")
+        }
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german), maximumTokensPerChunk: 500),
+            client: client
+        )
+
+        let result = try await proofreader.proofread(input)
+        #expect(result.text == "Erster Satz.\n\nZweiter Satz.")
+        #expect(await client.requests.count == 3)
+    }
+
+    @Test("Context overflow on a single oversized paragraph splits by sentence and succeeds")
+    func contextOverflowSplitsSingleParagraph() async throws {
+        let longParagraph = String(repeating: "Das ist ein Satz zum Testen. ", count: 12)
+        let client = MockProofreadingClient { prompt, _, _ in
+            let body = extractBody(from: prompt)
+            if body.count > 220 {
+                throw ModelFailure.contextSizeExceeded
+            }
+            return body.replacingOccurrences(of: "Testen", with: "Prüfen")
+        }
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german), maximumTokensPerChunk: 500),
+            client: client
+        )
+
+        let result = try await proofreader.proofread(longParagraph)
+        #expect(result.text.contains("Prüfen"))
+        #expect(!result.text.contains("Testen"))
+    }
+
+    @Test("Reshaped paragraphs fall back to paragraph-by-paragraph correction")
+    func reshapedParagraphsFallback() async throws {
+        let input = "Eins.\n\nZwei."
+        let client = MockProofreadingClient { prompt, _, _ in
+            let body = extractBody(from: prompt)
+            if body.contains("Eins.") && body.contains("Zwei.") {
+                return "Eins! Zwei!"
+            }
+            return body.replacingOccurrences(of: ".", with: "!")
+        }
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german), maximumTokensPerChunk: 500),
+            client: client
+        )
+
+        let result = try await proofreader.proofread(input)
+        #expect(result.text == "Eins!\n\nZwei!")
+        #expect(result.warnings.contains { $0.contains("paragraph structure") })
+    }
+
+    @Test("Empty model output throws emptyResponse")
+    func emptyResponseThrows() async {
+        let client = MockProofreadingClient { _, _, _ in "   \n  " }
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german)),
+            client: client
+        )
+
+        await #expect(throws: KorrektorError.emptyResponse) {
+            try await proofreader.proofread("Hallo Welt.")
+        }
+    }
+
+    @Test("Cancelling during a request stops the run with CancellationError")
+    func cancellationStopsPipeline() async throws {
+        let input = (1...5).map { "Absatz \($0) mit etwas Text." }.joined(separator: "\n\n")
+        let client = SlowProofreadingClient()
+        let proofreader = Proofreader(
+            options: ProofreadingOptions(language: .fixed(.german), maximumTokensPerChunk: 10),
+            client: client
+        )
+
+        let task = Task { try await proofreader.proofread(input) }
+        while await client.requestCount == 0 {
+            await Task.yield()
+        }
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(await client.requestCount == 1)
+    }
+}
+
+/// Hangs in `respond` until cancelled, so cancellation is tested mid-request.
+private actor SlowProofreadingClient: ProofreadingClient {
+    let contextSize = 8192
+    private(set) var requestCount = 0
+
+    nonisolated func supportsLocale(_ locale: Locale) -> Bool { true }
+
+    func tokenCount(for text: String) async -> Int { max(1, text.count / 4) }
+
+    func respond(to prompt: String, instructions: String) async throws -> String {
+        requestCount += 1
+        try await Task.sleep(for: .seconds(60))
+        return extractBody(from: prompt)
+    }
+}
+
+// MARK: - Response cleanup
+
+@Suite("ResponseCleanup")
+struct ResponseCleanupTests {
+
+    @Test("Echoed markers and added quotes are removed")
+    func stripsWrapping() {
+        #expect(ResponseCleanup.clean("<<<\nHallo Welt.\n>>>", source: "Hallo welt.") == "Hallo Welt.")
+        #expect(ResponseCleanup.clean("\"Hallo Welt.\"", source: "Hallo welt.") == "Hallo Welt.")
+        #expect(ResponseCleanup.clean("„Hallo Welt.“", source: "Hallo welt.") == "Hallo Welt.")
+    }
+
+    @Test("Wrapping the author wrote stays")
+    func keepsAuthorsQuotes() {
+        let quoted = "\"Wir kommen\", sagte sie. Er antwortete: \"Gut.\""
+        #expect(ResponseCleanup.clean(quoted, source: quoted) == quoted)
+        #expect(ResponseCleanup.clean("Pfeile <<< sind hier Text", source: "Pfeile <<< sind hier Text") == "Pfeile <<< sind hier Text")
+    }
+
+    @Test("Echoed markers do not break paragraph rebuild in the pipeline")
+    func pipelineStripsMarkers() async throws {
+        let client = MockProofreadingClient { prompt, _, _ in
+            "<<<\n" + extractBody(from: prompt).replacingOccurrences(of: "welt", with: "Welt") + "\n>>>"
+        }
+        let proofreader = Proofreader(options: ProofreadingOptions(language: .fixed(.german)), client: client)
+        let result = try await proofreader.proofread("Hallo welt.\n\nZweiter Absatz.")
+        #expect(result.text == "Hallo Welt.\n\nZweiter Absatz.")
+        #expect(result.warnings.isEmpty)
+    }
+}
+
+// MARK: - Clipboard restore
+
+@Suite("ClipboardRestore")
+struct ClipboardRestoreTests {
+
+    @Test("Restoring an empty snapshot clears what was left behind")
+    func emptySnapshotClears() {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("korrektor.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        pasteboard.setString("selected text from ⌘C", forType: .string)
+
+        Clipboard.restore([], to: pasteboard, ifChangeCountIs: pasteboard.changeCount)
+        #expect(pasteboard.string(forType: .string) == nil)
+    }
+
+    @Test("Nothing is restored once someone else wrote to the pasteboard")
+    func respectsForeignChanges() {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("korrektor.test.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        let ours = pasteboard.changeCount
+        pasteboard.clearContents()
+        pasteboard.setString("user copied this meanwhile", forType: .string)
+
+        Clipboard.restore([], to: pasteboard, ifChangeCountIs: ours)
+        #expect(pasteboard.string(forType: .string) == "user copied this meanwhile")
+    }
+}
+
+// MARK: - Protected spans
+
+@Suite("ProtectedText")
+struct ProtectedTextTests {
+
+    private func protectedBody(_ text: String) -> (String, [String]) {
+        let protected = ProtectedText.protect([Segment(body: text, separator: "")])
+        return (protected.segments[0].body, protected.originals)
+    }
+
+    @Test("URLs, e-mail addresses and code become tokens and come back unchanged")
+    func roundTrip() {
+        let text = "Run `git comit` and visit https://exmaple.com/teh-page or write to leo@exmaple.com."
+        let (body, originals) = protectedBody(text)
+        #expect(body == "Run ⟦1⟧ and visit ⟦2⟧ or write to ⟦3⟧.")
+        #expect(originals == ["`git comit`", "https://exmaple.com/teh-page", "leo@exmaple.com"])
+        #expect(ProtectedText.restore(body, originals: originals) == text)
+    }
+
+    @Test("A missing full-stop space is not mistaken for a domain")
+    func bareWordDotWordStaysEditable() {
+        let (body, originals) = protectedBody("Das geht.Es regnet. Siehe www.example.com und example.com/pfad.")
+        #expect(body == "Das geht.Es regnet. Siehe ⟦1⟧ und ⟦2⟧.")
+        #expect(originals == ["www.example.com", "example.com/pfad"])
+    }
+
+    @Test("Fenced code is protected as one block")
+    func fencedCode() {
+        let (body, originals) = protectedBody("Vorher:\n```\nlet x = `y`\n```\nnachher.")
+        #expect(body == "Vorher:\n⟦1⟧\nnachher.")
+        #expect(originals == ["```\nlet x = `y`\n```"])
+    }
+
+    @Test("Lost, duplicated or invented tokens are rejected")
+    func rejectsBrokenAnswers() {
+        let originals = ["https://a.example/x", "`b`"]
+        #expect(ProtectedText.restore("only ⟦1⟧", originals: originals) == nil)
+        #expect(ProtectedText.restore("⟦1⟧ ⟦1⟧ ⟦2⟧", originals: originals) == nil)
+        #expect(ProtectedText.restore("⟦1⟧ ⟦2⟧ ⟦3⟧", originals: originals) == nil)
+        #expect(ProtectedText.restore("⟦2⟧ then ⟦1⟧", originals: originals) == "`b` then https://a.example/x")
+    }
+
+    @Test("Text that already contains the token brackets is sent unprotected")
+    func existingBracketsDisableProtection() {
+        let (body, originals) = protectedBody("Siehe ⟦1⟧ und https://example.com/x")
+        #expect(body == "Siehe ⟦1⟧ und https://example.com/x")
+        #expect(originals.isEmpty)
+    }
+}
+
+@Suite("ProtectedTextPipeline")
+struct ProtectedTextPipelineTests {
+
+    /// Stands in for the real model's habit of "fixing" URLs and code.
+    private static func overeagerFixes(_ text: String) -> String {
+        text.replacingOccurrences(of: "comit", with: "commit")
+            .replacingOccurrences(of: "exmaple", with: "example")
+            .replacingOccurrences(of: "teh", with: "the")
+            .replacingOccurrences(of: "Bitte besuch", with: "Bitte besuche")
+    }
+
+    @Test("The model never sees protected spans, so it cannot change them")
+    func urlsAndCodeSurvive() async throws {
+        let input = "Bitte besuch https://exmaple.com/teh-page und führe `git comit` aus.\n\nDanke."
+        let client = MockProofreadingClient { prompt, _, _ in
+            Self.overeagerFixes(extractBody(from: prompt))
+        }
+        let proofreader = Proofreader(options: ProofreadingOptions(language: .fixed(.german)), client: client)
+
+        let result = try await proofreader.proofread(input)
+        #expect(result.text == "Bitte besuche https://exmaple.com/teh-page und führe `git comit` aus.\n\nDanke.")
+        let sent = await client.requests
+        #expect(!sent.joined().contains("exmaple"))
+    }
+
+    @Test("A dropped token in one paragraph keeps that paragraph, the others are corrected")
+    func droppedTokenKeepsOriginalParagraph() async throws {
+        let input = "Siehe https://example.com/a hier.\n\nZweiter absatz."
+        let client = MockProofreadingClient { prompt, _, _ in
+            extractBody(from: prompt)
+                .replacingOccurrences(of: "⟦1⟧ ", with: "")
+                .replacingOccurrences(of: "absatz", with: "Absatz")
+        }
+        let proofreader = Proofreader(options: ProofreadingOptions(language: .fixed(.german)), client: client)
+
+        let result = try await proofreader.proofread(input)
+        #expect(result.text == "Siehe https://example.com/a hier.\n\nZweiter Absatz.")
+        #expect(result.warnings.contains { $0.contains("protected") })
+    }
+}
+
+// MARK: - Selection safety
+
+@Suite("SelectionSnapshot")
+struct SelectionSnapshotTests {
+
+    private let original = SelectionSnapshot(processID: 42, selectedText: "Hallo welt", range: [10, 10])
+
+    @Test("An untouched selection may be replaced")
+    func unchanged() {
+        #expect(SelectionSnapshot.isSafeToWrite(before: original, after: original, elementStillFocused: true, readWithCommandC: false))
+    }
+
+    @Test("A moved, changed or defocused selection is never overwritten")
+    func changed() {
+        var moved = original
+        moved.range = [30, 10]
+        var retyped = original
+        retyped.selectedText = "Etwas anderes"
+        var otherApp = original
+        otherApp.processID = 7
+
+        for after in [moved, retyped, otherApp] {
+            #expect(!SelectionSnapshot.isSafeToWrite(before: original, after: after, elementStillFocused: true, readWithCommandC: false))
+        }
+        #expect(!SelectionSnapshot.isSafeToWrite(before: original, after: original, elementStillFocused: false, readWithCommandC: false))
+    }
+
+    @Test("After ⌘C the range decides, because the app hides its selected text")
+    func commandCPath() {
+        let before = SelectionSnapshot(processID: 42, selectedText: nil, range: [5, 3])
+        var after = before
+        #expect(SelectionSnapshot.isSafeToWrite(before: before, after: after, elementStillFocused: true, readWithCommandC: true))
+        after.range = [9, 0]
+        #expect(!SelectionSnapshot.isSafeToWrite(before: before, after: after, elementStillFocused: true, readWithCommandC: true))
+    }
+}

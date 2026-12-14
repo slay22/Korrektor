@@ -21,10 +21,10 @@ final class AppSettings {
     }
 
     var languageChoice: LanguageChoice = .automatic {
-        didSet { defaults.set(languageChoice.code, forKey: Key.language); notifyChange() }
+        didSet { defaults.set(languageChoice.code, forKey: Key.language) }
     }
     var thorough = false {
-        didSet { defaults.set(thorough, forKey: Key.thorough); notifyChange() }
+        didSet { defaults.set(thorough, forKey: Key.thorough) }
     }
     var automaticCopy = true {
         didSet { defaults.set(automaticCopy, forKey: Key.automaticCopy) }
@@ -36,10 +36,10 @@ final class AppSettings {
         didSet { defaults.set(hotkey.defaultsValue, forKey: Key.hotkey); notifyChange() }
     }
     var mode: CorrectionMode = .replaceSelection {
-        didSet { defaults.set(mode.rawValue, forKey: Key.mode); notifyChange() }
+        didSet { defaults.set(mode.rawValue, forKey: Key.mode) }
     }
     var clipboardFallback = false {
-        didSet { defaults.set(clipboardFallback, forKey: Key.clipboardFallback); notifyChange() }
+        didSet { defaults.set(clipboardFallback, forKey: Key.clipboardFallback) }
     }
 
     /// nil when the shortcut is registered, otherwise why it is not.

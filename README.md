@@ -88,6 +88,11 @@ instead. It is off by default because the fallback can act on more than you sele
 without a selection, `⌘C` copies the whole line). It only ever runs inside a text area, never in a
 password field, and puts your clipboard back afterwards.
 
+**If you move on while it corrects.** Before writing back, Korrektor checks that the same text field
+still has focus and the selection has not moved or changed. If it has, nothing in the document is
+touched: the correction goes to the clipboard and the HUD says *Selection changed — correction copied
+instead*.
+
 ## Command line
 
 ```bash
@@ -120,6 +125,9 @@ Exit codes: `0` success, `1` failure (model unavailable, correction failed), `2`
 - Language (`Auto` or fixed) and **Second pass** at the top
 - **Original** (type or *Paste*) and **Correction** side by side
 - **Correct** = `⌘↩`; the result is copied automatically (can be turned off)
+- **Stop** (`Esc`) cancels a running correction; the original stays as it was
+- Every note about the run (language mismatch, a section redone paragraph by paragraph …) is listed
+  under the panes
 - **Show changes** marks what changed (red = gone, green = new)
 - Settings are remembered; closing the window keeps the shortcut alive
 
@@ -128,6 +136,11 @@ Exit codes: `0` success, `1` failure (model unavailable, correction failed), `2`
 - **Touch nothing but mistakes.** The prompt allows spelling, grammar, punctuation and
   capitalisation only. Wording, style, length, meaning, numbers, names, URLs and markup stay as they
   were.
+- **URLs, e-mail addresses and code never reach the model.** They are swapped for placeholders before
+  sending and put back afterwards, because the model "corrects" `git comit` or `exmaple.com` despite
+  the prompt. If the model loses a placeholder, that paragraph is kept as you wrote it, with a note.
+  Bare `word.tld` without `www.` or a path is not protected, so a missing space after a full stop
+  (`geht.Es`) still gets fixed.
 - **Paragraphs stay paragraphs.** The text is split into paragraphs and the separators come back
   from the original, so a model that drops a blank line cannot lose text. If it reshapes the
   paragraph structure, that section is redone paragraph by paragraph.
@@ -159,7 +172,7 @@ Exit codes: `0` success, `1` failure (model unavailable, correction failed), `2`
 
 ```bash
 make            # CLI + app
-make test       # 27 tests without the model (splitting, diff, languages, shortcut recording)
+make test       # 50 tests without the model (splitting, pipeline, protected spans, response cleanup, diff, languages, shortcut recording)
 make live-test  # one test against the real model
 make run        # launch the app
 ```

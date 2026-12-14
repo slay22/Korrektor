@@ -25,16 +25,38 @@ public enum Clipboard {
     }
 
     /// Copies items out of the pasteboard so they can be put back afterwards.
-    public static func snapshot() -> [NSPasteboardItem] {
-        NSPasteboard.general.pasteboardItems?.compactMap { $0.copy() as? NSPasteboardItem } ?? []
+    /// Each item is rebuilt from its data representations because
+    /// `NSPasteboardItem` does not conform to `NSCopying`.
+    public static func snapshot(from pasteboard: NSPasteboard = .general) -> [NSPasteboardItem] {
+        copyItems(pasteboard.pasteboardItems ?? [])
+    }
+
+    static func copyItems(_ items: [NSPasteboardItem]) -> [NSPasteboardItem] {
+        items.compactMap { item in
+            let copy = NSPasteboardItem()
+            var copiedAny = false
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    copy.setData(data, forType: type)
+                    copiedAny = true
+                }
+            }
+            return copiedAny ? copy : nil
+        }
     }
 
     /// Puts a snapshot back, but only when nothing else has taken over the
-    /// pasteboard in the meantime.
-    public static func restore(_ items: [NSPasteboardItem], ifChangeCountIs changeCount: Int) {
-        guard !items.isEmpty, NSPasteboard.general.changeCount == changeCount else { return }
-        let pasteboard = NSPasteboard.general
+    /// pasteboard in the meantime. An empty snapshot means the pasteboard was
+    /// empty, so restoring it clears whatever we left there.
+    public static func restore(
+        _ items: [NSPasteboardItem],
+        to pasteboard: NSPasteboard = .general,
+        ifChangeCountIs changeCount: Int
+    ) {
+        guard pasteboard.changeCount == changeCount else { return }
         pasteboard.clearContents()
-        pasteboard.writeObjects(items)
+        if !items.isEmpty {
+            pasteboard.writeObjects(items)
+        }
     }
 }

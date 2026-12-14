@@ -64,6 +64,9 @@ public enum CorrectionMode: String, Codable, Sendable, CaseIterable {
 public enum SelectionOutcome: Sendable, Equatable {
     case replaced(changes: Int)
     case copied(changes: Int)
+    /// The user moved on while the model was working; writing back would have
+    /// overwritten something else, so the correction went to the clipboard.
+    case selectionChanged(changes: Int)
     case nothingSelected
     case noAccessibilityPermission
     case secureField
@@ -75,6 +78,8 @@ public enum SelectionOutcome: Sendable, Equatable {
             changes == 0 ? "No changes needed" : "Corrected · \(changes) change\(changes == 1 ? "" : "s")"
         case .copied(let changes):
             changes == 0 ? "Copied · no changes needed" : "Copied · \(changes) change\(changes == 1 ? "" : "s")"
+        case .selectionChanged:
+            "Selection changed — correction copied instead"
         case .nothingSelected:
             "Select some text first"
         case .secureField:
@@ -111,23 +116,38 @@ public struct SelectionCorrector: Sendable {
         guard AccessibilityAccess.isTrusted else { return .noAccessibilityPermission }
 
         let element = Accessibility.focusedElement()
-        guard let element, !Accessibility.isSecureTextElement(element) else {
+        guard let element else {
+            return .nothingSelected
+        }
+        guard !Accessibility.isSecureTextElement(element) else {
             return .secureField
         }
 
-        var selection = Accessibility.selectedText(of: element)
+        let before = SelectionSnapshot.current(of: element)
+        var selection = before.selectedText
         var readWithCommandC = false
+        var savedClipboardForFallback: (items: [NSPasteboardItem], changeCount: Int)?
 
         // The ⌘C detour only makes sense inside something that holds text: in a
         // window that does not, ⌘C can copy whatever happens to be focused.
         if selection?.isEmpty ?? true, clipboardFallback, Accessibility.isTextElement(element) {
-            if let copied = await KeyboardCommand.copySelection(), !copied.isEmpty {
-                selection = copied
-                readWithCommandC = true
+            let saved = Clipboard.snapshot()
+            let beforeCopy = Clipboard.changeCount
+            if let copied = await KeyboardCommand.copySelection() {
+                savedClipboardForFallback = (saved, Clipboard.changeCount)
+                if !copied.isEmpty {
+                    selection = copied
+                    readWithCommandC = true
+                }
+            } else if Clipboard.changeCount != beforeCopy {
+                Clipboard.restore(saved, ifChangeCountIs: Clipboard.changeCount)
             }
         }
 
         guard let text = selection, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if let fallback = savedClipboardForFallback {
+                Clipboard.restore(fallback.items, ifChangeCountIs: fallback.changeCount)
+            }
             return .nothingSelected
         }
 
@@ -135,6 +155,9 @@ public struct SelectionCorrector: Sendable {
         do {
             result = try await Proofreader(options: options).proofread(text, onProgress: onProgress)
         } catch {
+            if let fallback = savedClipboardForFallback {
+                Clipboard.restore(fallback.items, ifChangeCountIs: fallback.changeCount)
+            }
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return .failed(message)
         }
@@ -145,12 +168,62 @@ public struct SelectionCorrector: Sendable {
             return .copied(changes: changes)
         }
 
+        // The model takes seconds. Whatever is selected by now is only ours to
+        // overwrite if it is still the same text in the same place.
+        let after = SelectionSnapshot.current(of: element)
+        let elementStillFocused = Accessibility.focusedElement().map { CFEqual($0, element) } ?? false
+        guard SelectionSnapshot.isSafeToWrite(
+            before: before,
+            after: after,
+            elementStillFocused: elementStillFocused,
+            readWithCommandC: readWithCommandC
+        ) else {
+            Clipboard.write(result.text)
+            return .selectionChanged(changes: changes)
+        }
+
         if !readWithCommandC, Accessibility.replaceSelectedText(of: element, with: result.text) {
             return .replaced(changes: changes)
         }
 
-        await KeyboardCommand.pasteReplacingSelection(result.text)
+        await KeyboardCommand.pasteReplacingSelection(
+            result.text,
+            restoring: savedClipboardForFallback?.items
+        )
         return .replaced(changes: changes)
+    }
+}
+
+// MARK: - Has the selection moved?
+
+/// What the selection looked like at one moment, compared before writing back.
+struct SelectionSnapshot: Equatable {
+    var processID: pid_t?
+    var selectedText: String?
+    /// Location and length of the selected range, when the app reports one.
+    var range: [Int]?
+
+    static func current(of element: AXUIElement) -> SelectionSnapshot {
+        SelectionSnapshot(
+            processID: Accessibility.processID(of: element),
+            selectedText: Accessibility.selectedText(of: element),
+            range: Accessibility.selectedRange(of: element)
+        )
+    }
+
+    /// Writing back is only safe when the same element in the same app still has
+    /// focus and the selection has not moved. With the ⌘C detour the app does not
+    /// expose its selected text, so the range (if any) is all there is to compare.
+    static func isSafeToWrite(
+        before: SelectionSnapshot,
+        after: SelectionSnapshot,
+        elementStillFocused: Bool,
+        readWithCommandC: Bool
+    ) -> Bool {
+        guard elementStillFocused, before.processID == after.processID else { return false }
+        if before.range != nil || after.range != nil, before.range != after.range { return false }
+        if !readWithCommandC, before.selectedText != after.selectedText { return false }
+        return true
     }
 }
 
@@ -169,8 +242,16 @@ enum Accessibility {
     }
 
     static func role(of element: AXUIElement) -> String? {
+        stringAttribute(kAXRoleAttribute as CFString, of: element)
+    }
+
+    static func subrole(of element: AXUIElement) -> String? {
+        stringAttribute(kAXSubroleAttribute as CFString, of: element)
+    }
+
+    private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
         var value: AnyObject?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &value) == .success else {
+        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else {
             return nil
         }
         return value as? String
@@ -178,7 +259,7 @@ enum Accessibility {
 
     /// Passwords are never read, corrected or replaced.
     static func isSecureTextElement(_ element: AXUIElement) -> Bool {
-        role(of: element) == "AXSecureTextField"
+        role(of: element) == "AXSecureTextField" || subrole(of: element) == "AXSecureTextField"
     }
 
     /// Whether ⌘C/⌘V is worth trying: the focused element looks like a place
@@ -188,6 +269,22 @@ enum Accessibility {
         return [
             "AXTextField", "AXTextArea", "AXComboBox", "AXWebArea", "AXSearchField",
         ].contains(role)
+    }
+
+    static func processID(of element: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+    }
+
+    static func selectedRange(of element: AXUIElement) -> [Int]? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else {
+            return nil
+        }
+        var range = CFRange()
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
+        return [range.location, range.length]
     }
 
     static func selectedText(of element: AXUIElement) -> String? {
@@ -229,8 +326,8 @@ enum KeyboardCommand {
     }
 
     /// ⌘V with the correction on the clipboard, then hand the clipboard back.
-    static func pasteReplacingSelection(_ text: String) async {
-        let saved = Clipboard.snapshot()
+    static func pasteReplacingSelection(_ text: String, restoring savedClipboard: [NSPasteboardItem]? = nil) async {
+        let saved = savedClipboard ?? Clipboard.snapshot()
         Clipboard.write(text)
         let ourChangeCount = Clipboard.changeCount
 

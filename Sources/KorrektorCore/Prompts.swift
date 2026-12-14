@@ -25,6 +25,7 @@ enum Prompts {
 
         Do not translate. Do not explain. Do not start with a preamble, do not wrap the result in quotes.
         Return the corrected text alone, with exactly the same paragraphs and line breaks as the input.
+        Tokens like ⟦1⟧ stand for URLs, e-mail addresses or code: copy every token exactly as it is, in the same place.
         """ + languageLine(language)
     }
 
@@ -41,6 +42,7 @@ enum Prompts {
         Leave every correct sentence exactly as it is. Change as little as possible.
         Do not rephrase, do not shorten, do not add anything, do not explain.
         Return the corrected text alone, with the same paragraphs and line breaks.
+        Tokens like ⟦1⟧ stand for URLs, e-mail addresses or code: copy every token exactly as it is, in the same place.
         """ + languageLine(language)
     }
 

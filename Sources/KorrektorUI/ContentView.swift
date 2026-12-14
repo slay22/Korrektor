@@ -42,6 +42,8 @@ final class KorrektorViewModel {
     private(set) var warnings: [String] = []
 
     private var automaticCopyTask: Task<Void, Never>?
+    private var correctionTask: Task<Void, Never>?
+    private var activeRunID: UUID?
 
     var hasResult: Bool { !output.isEmpty }
 
@@ -52,6 +54,7 @@ final class KorrektorViewModel {
     /// What the shortcut does in "review in the window" mode: fill the window
     /// with the copied text and start correcting straight away.
     func loadForReview(_ text: String) async {
+        cancelCorrection()
         input = text
         output = ""
         showsDiff = false
@@ -61,46 +64,79 @@ final class KorrektorViewModel {
         await correct()
     }
 
+    func cancelCorrection() {
+        guard isWorking else { return }
+        activeRunID = nil
+        correctionTask?.cancel()
+        correctionTask = nil
+        isWorking = false
+        statusMessage = "Cancelled"
+    }
+
     func correct() async {
         guard !isWorking else { return }
         let text = input
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
+        automaticCopyTask?.cancel()
+        let runID = UUID()
+        activeRunID = runID
         isWorking = true
         errorMessage = nil
         warnings = []
         statusMessage = "Correcting …"
-        defer { isWorking = false }
 
+        let options = settings.proofreadingOptions
         let progressHandler: @Sendable (ProofreadingProgress) -> Void = { [weak self] progress in
             Task { @MainActor [weak self] in
-                self?.statusMessage = progress.status
+                guard let self, self.activeRunID == runID else { return }
+                self.statusMessage = progress.status
             }
         }
 
-        do {
-            let result = try await Proofreader(options: settings.proofreadingOptions)
-                .proofread(text, onProgress: progressHandler)
-
-            output = result.text
-            detectedLanguage = result.language
-            warnings = result.warnings
-            changeCount = Diff.changeCount(original: text, corrected: result.text)
-
-            var parts: [String] = []
-            if let language = result.language {
-                parts.append(result.languageWasDetected ? "\(language.displayName) detected" : language.displayName)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeRunID == runID {
+                    self.isWorking = false
+                    self.correctionTask = nil
+                    self.activeRunID = nil
+                }
             }
-            parts.append(changeCount == 0 ? "no changes" : "\(changeCount) change\(changeCount == 1 ? "" : "s")")
-            if automaticCopy {
-                parts.append(Clipboard.write(result.text) ? "copied ✓" : "clipboard not writable")
+
+            do {
+                let result = try await Proofreader(options: options)
+                    .proofread(text, onProgress: progressHandler)
+                try Task.checkCancellation()
+                guard self.activeRunID == runID else { return }
+
+                self.output = result.text
+                self.detectedLanguage = result.language
+                self.warnings = result.warnings
+                self.changeCount = Diff.changeCount(original: text, corrected: result.text)
+
+                var parts: [String] = []
+                if let language = result.language {
+                    parts.append(result.languageWasDetected ? "\(language.displayName) detected" : language.displayName)
+                }
+                parts.append(self.changeCount == 0 ? "no changes" : "\(self.changeCount) change\(self.changeCount == 1 ? "" : "s")")
+                if self.automaticCopy {
+                    parts.append(Clipboard.write(result.text) ? "copied ✓" : "clipboard not writable")
+                }
+                self.statusMessage = parts.joined(separator: " · ")
+                if self.changeCount == 0 { self.showsDiff = false }
+            } catch is CancellationError {
+                if self.activeRunID == runID {
+                    self.statusMessage = "Cancelled"
+                }
+            } catch {
+                guard self.activeRunID == runID else { return }
+                self.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.statusMessage = ""
             }
-            statusMessage = parts.joined(separator: " · ")
-            if changeCount == 0 { showsDiff = false }
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            statusMessage = ""
         }
+        correctionTask = task
+        await task.value
     }
 
     func pasteFromClipboard() {
@@ -108,12 +144,14 @@ final class KorrektorViewModel {
             errorMessage = "The clipboard contains no text."
             return
         }
+        cancelCorrection()
         input = text
         errorMessage = nil
         statusMessage = ""
         output = ""
         showsDiff = false
         changeCount = 0
+        warnings = []
     }
 
     func copyResult() {
@@ -122,6 +160,7 @@ final class KorrektorViewModel {
     }
 
     func clear() {
+        cancelCorrection()
         input = ""
         output = ""
         errorMessage = nil
@@ -312,7 +351,7 @@ struct ContentView: View {
                 .frame(height: 20)
             }
 
-            if let warning = viewModel.warnings.first {
+            ForEach(Array(viewModel.warnings.enumerated()), id: \.offset) { _, warning in
                 Text("Note: \(warning)")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -326,6 +365,11 @@ struct ContentView: View {
                     .help("Keeps the clipboard in step with the correction, including your own edits.")
 
                 Spacer()
+
+                if viewModel.isWorking {
+                    Button("Stop") { viewModel.cancelCorrection() }
+                        .keyboardShortcut(.cancelAction)
+                }
 
                 Button("Copy") { viewModel.copyResult() }
                     .disabled(!viewModel.hasResult)

@@ -108,9 +108,16 @@ public enum KorrektorError: LocalizedError, Sendable, Equatable {
 /// behind that one call.
 public struct Proofreader: Sendable {
     public let options: ProofreadingOptions
+    private let clientOverride: (any ProofreadingClient)?
 
     public init(options: ProofreadingOptions = ProofreadingOptions()) {
         self.options = options
+        self.clientOverride = nil
+    }
+
+    init(options: ProofreadingOptions = ProofreadingOptions(), client: any ProofreadingClient) {
+        self.options = options
+        self.clientOverride = client
     }
 
     public static func availability() -> ModelAvailability {
@@ -135,16 +142,21 @@ public struct Proofreader: Sendable {
         _ text: String,
         onProgress: (@Sendable (ProofreadingProgress) -> Void)? = nil
     ) async throws -> ProofreadingResult {
-        if let message = Proofreader.availability().message {
-            throw KorrektorError.modelUnavailable(message)
+        let client: any ProofreadingClient
+        if let clientOverride {
+            client = clientOverride
+        } else {
+            if let message = Proofreader.availability().message {
+                throw KorrektorError.modelUnavailable(message)
+            }
+            client = SystemLanguageModelClient()
         }
+
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw KorrektorError.emptyInput
         }
 
-        let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
-        let counter = TokenCounter(model: model)
-        let budget = options.maximumTokensPerChunk ?? max(400, min(3000, (model.contextSize - 800) / 2))
+        let budget = options.maximumTokensPerChunk ?? max(400, min(3000, (client.contextSize - 800) / 2))
 
         let detected = LanguageDetector.detect(in: text)
         let language = options.language.language ?? detected
@@ -156,7 +168,7 @@ public struct Proofreader: Sendable {
         if language == nil, options.language == .automatic {
             warnings.append("Language not recognised — corrected without a language hint.")
         }
-        if let language, !SystemLanguageModel.default.supportsLocale(Locale(identifier: language.code)) {
+        if let language, !client.supportsLocale(Locale(identifier: language.code)) {
             warnings.append("This system does not fully support \(language.displayName) for the model.")
         }
 
@@ -170,8 +182,7 @@ public struct Proofreader: Sendable {
             instructions: Prompts.proofreading(language: language),
             phase: .correcting,
             budget: budget,
-            model: model,
-            counter: counter,
+            client: client,
             onProgress: onProgress
         )
         warnings += corrected.warnings
@@ -182,8 +193,7 @@ public struct Proofreader: Sendable {
                 instructions: Prompts.finalReview(language: language),
                 phase: .reviewing,
                 budget: budget,
-                model: model,
-                counter: counter,
+                client: client,
                 onProgress: onProgress
             )
             warnings += second.warnings
@@ -218,23 +228,36 @@ extension Proofreader {
         instructions: String,
         phase: ProofreadingPhase,
         budget: Int,
-        model: SystemLanguageModel,
-        counter: TokenCounter,
+        client: any ProofreadingClient,
         onProgress: (@Sendable (ProofreadingProgress) -> Void)?
     ) async throws -> Outcome {
-        let segments = await expandOversizedParagraphs(
-            TextSplitter.segments(of: text),
-            budget: budget,
-            counter: counter
-        )
-        let chunks = await TextSplitter.chunks(of: segments, maxTokens: budget) { text in
-            await counter.count(text)
+        let segments = TextSplitter.segments(of: text)
+        let grouped = await TextSplitter.chunks(of: segments, maxTokens: budget) { segmentText in
+            await client.tokenCount(for: segmentText)
+        }
+
+        // Split oversized single-paragraph chunks into isolated one-segment
+        // chunks so their internal " " or "\n" joiners are never mistaken for
+        // missing paragraph breaks during rebuild.
+        var chunks: [[Segment]] = []
+        for chunk in grouped {
+            if chunk.count == 1,
+               chunk[0].body.count > 200,
+               await client.tokenCount(for: chunk[0].body) > budget {
+                let pieces = splitOversizedSegment(chunk[0], maxCharacters: budget * 4)
+                for piece in pieces {
+                    chunks.append([piece])
+                }
+            } else {
+                chunks.append(chunk)
+            }
         }
 
         var correctedSegments: [Segment] = []
         var warnings: [String] = []
 
         for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
             onProgress?(ProofreadingProgress(phase: phase, finishedChunks: index, totalChunks: chunks.count))
             let outcome = try await correct(
                 chunk: chunk,
@@ -242,7 +265,7 @@ extension Proofreader {
                 phase: phase,
                 depth: 0,
                 budget: budget,
-                model: model
+                client: client
             )
             correctedSegments += outcome.segments
             warnings += outcome.warnings
@@ -254,30 +277,27 @@ extension Proofreader {
         )
     }
 
-    /// A paragraph that alone exceeds the budget cannot be sent whole, so it is
-    /// cut at sentence boundaries before chunking.
-    private func expandOversizedParagraphs(
-        _ segments: [Segment],
-        budget: Int,
-        counter: TokenCounter
-    ) async -> [Segment] {
-        var result: [Segment] = []
-        for segment in segments {
-            guard await counter.count(segment.body) > budget, segment.body.count > 200 else {
-                result.append(segment)
-                continue
+    /// Cuts a paragraph that alone exceeds the budget at sentence boundaries,
+    /// preserving whether a piece ended on a single newline or a space.
+    private func splitOversizedSegment(_ segment: Segment, maxCharacters: Int) -> [Segment] {
+        let pieces = TextSplitter.splitLongBody(segment.body, maxCharacters: maxCharacters)
+        guard pieces.count > 1 else { return [segment] }
+
+        return pieces.enumerated().map { index, piece in
+            let isLast = index == pieces.count - 1
+            let separator: String
+            if isLast {
+                separator = segment.separator
+            } else if piece.hasSuffix("\n") {
+                separator = "\n"
+            } else {
+                separator = " "
             }
-            let pieces = TextSplitter.splitLongBody(segment.body, maxCharacters: budget * 4)
-            for (index, piece) in pieces.enumerated() {
-                result.append(
-                    Segment(
-                        body: piece.trimmingCharacters(in: .whitespacesAndNewlines),
-                        separator: index == pieces.count - 1 ? segment.separator : " "
-                    )
-                )
-            }
+            return Segment(
+                body: piece.trimmingCharacters(in: .whitespacesAndNewlines),
+                separator: separator
+            )
         }
-        return result
     }
 
     private func correct(
@@ -286,31 +306,109 @@ extension Proofreader {
         phase: ProofreadingPhase,
         depth: Int,
         budget: Int,
-        model: SystemLanguageModel
+        client: any ProofreadingClient
     ) async throws -> ChunkOutcome {
+        try Task.checkCancellation()
         let source = TextSplitter.assemble(chunk)
+        let protected = ProtectedText.protect(chunk)
+        let sent = TextSplitter.assemble(protected.segments)
 
         do {
-            let session = LanguageModelSession(model: model, instructions: instructions)
             let prompt = phase == .correcting
-                ? Prompts.request(for: source)
-                : Prompts.reviewRequest(for: source)
-            let response = try await session.respond(to: prompt).content
-            return try await repair(response, of: chunk, source: source, instructions: instructions, phase: phase, depth: depth, budget: budget, model: model)
+                ? Prompts.request(for: sent)
+                : Prompts.reviewRequest(for: sent)
+            let answer = try await client.respond(to: prompt, instructions: instructions)
+            let cleaned = ResponseCleanup.clean(answer, source: sent)
+            guard let response = ProtectedText.restore(cleaned, originals: protected.originals) else {
+                return try await protectedTextLost(
+                    chunk: chunk,
+                    instructions: instructions,
+                    phase: phase,
+                    depth: depth,
+                    budget: budget,
+                    client: client
+                )
+            }
+            return try await repair(
+                response,
+                of: chunk,
+                source: source,
+                instructions: instructions,
+                phase: phase,
+                depth: depth,
+                budget: budget,
+                client: client
+            )
+        } catch let error as CancellationError {
+            throw error
         } catch let error as KorrektorError {
             throw error
-        } catch {
-            if isContextOverflow(error), chunk.count > 1, depth < 3 {
+        } catch ModelFailure.contextSizeExceeded where depth < 3 {
+            if chunk.count > 1 {
                 let half = chunk.count / 2
-                let left = try await correct(chunk: Array(chunk[..<half]), instructions: instructions, phase: phase, depth: depth + 1, budget: budget, model: model)
-                let right = try await correct(chunk: Array(chunk[half...]), instructions: instructions, phase: phase, depth: depth + 1, budget: budget, model: model)
+                let left = try await correct(chunk: Array(chunk[..<half]), instructions: instructions, phase: phase, depth: depth + 1, budget: budget, client: client)
+                let right = try await correct(chunk: Array(chunk[half...]), instructions: instructions, phase: phase, depth: depth + 1, budget: budget, client: client)
                 return ChunkOutcome(
                     segments: left.segments + right.segments,
                     warnings: left.warnings + right.warnings
                 )
             }
-            throw map(error)
+            if let only = chunk.first, only.body.count > 200 {
+                let pieces = splitOversizedSegment(only, maxCharacters: max(100, only.body.count / 2))
+                if pieces.count > 1 {
+                    var segments: [Segment] = []
+                    var warnings: [String] = []
+                    for piece in pieces {
+                        let outcome = try await correct(chunk: [piece], instructions: instructions, phase: phase, depth: depth + 1, budget: budget, client: client)
+                        segments += outcome.segments
+                        warnings += outcome.warnings
+                    }
+                    return ChunkOutcome(segments: segments, warnings: warnings)
+                }
+            }
+            throw KorrektorError.contextOverflow
+        } catch ModelFailure.contextSizeExceeded {
+            throw KorrektorError.contextOverflow
+        } catch ModelFailure.mapped(let mapped) {
+            throw mapped
+        } catch {
+            throw KorrektorError.failed(error.localizedDescription)
         }
+    }
+
+    /// The model dropped or mangled a protected token, so its answer cannot be
+    /// put back together safely. Several paragraphs are retried one by one; a
+    /// single paragraph is kept as the author wrote it rather than guessed at.
+    private func protectedTextLost(
+        chunk: [Segment],
+        instructions: String,
+        phase: ProofreadingPhase,
+        depth: Int,
+        budget: Int,
+        client: any ProofreadingClient
+    ) async throws -> ChunkOutcome {
+        guard chunk.count > 1, depth < 3 else {
+            return ChunkOutcome(
+                segments: chunk,
+                warnings: ["A paragraph was left unchanged because the model altered a protected URL, e-mail address or code span."]
+            )
+        }
+
+        var segments: [Segment] = []
+        var warnings: [String] = []
+        for segment in chunk {
+            let outcome = try await correct(
+                chunk: [segment],
+                instructions: instructions,
+                phase: phase,
+                depth: depth + 1,
+                budget: budget,
+                client: client
+            )
+            segments += outcome.segments
+            warnings += outcome.warnings
+        }
+        return ChunkOutcome(segments: segments, warnings: warnings)
     }
 
     private func repair(
@@ -321,7 +419,7 @@ extension Proofreader {
         phase: ProofreadingPhase,
         depth: Int,
         budget: Int,
-        model: SystemLanguageModel
+        client: any ProofreadingClient
     ) async throws -> ChunkOutcome {
         let trimmed = response.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceTrimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -333,6 +431,9 @@ extension Proofreader {
         var warnings: [String] = []
         if sourceTrimmed.count > 80, trimmed.count < Int(Double(sourceTrimmed.count) * 0.6) {
             warnings.append("One section got much shorter (\(sourceTrimmed.count) → \(trimmed.count) characters).")
+        }
+        if sourceTrimmed.count > 80, trimmed.count > Int(Double(sourceTrimmed.count) * 1.4) {
+            warnings.append("One section got much longer (\(sourceTrimmed.count) → \(trimmed.count) characters) — check it for added text.")
         }
 
         if let rebuilt = TextSplitter.rebuild(from: response, using: chunk) {
@@ -357,7 +458,7 @@ extension Proofreader {
                 phase: phase,
                 depth: depth + 1,
                 budget: budget,
-                model: model
+                client: client
             )
             segments += outcome.segments
             warnings += outcome.warnings
@@ -365,22 +466,61 @@ extension Proofreader {
         warnings.append("Paragraphs were corrected one by one because the model changed the paragraph structure.")
         return ChunkOutcome(segments: segments, warnings: warnings)
     }
+}
 
-    private func isContextOverflow(_ error: Error) -> Bool {
-        guard let languageModelError = error as? LanguageModelError else { return false }
-        if case .contextSizeExceeded = languageModelError { return true }
-        return false
+// MARK: - Model client
+
+protocol ProofreadingClient: Sendable {
+    var contextSize: Int { get }
+    func supportsLocale(_ locale: Locale) -> Bool
+    func tokenCount(for text: String) async -> Int
+    func respond(to prompt: String, instructions: String) async throws -> String
+}
+
+enum ModelFailure: Error {
+    case contextSizeExceeded
+    case mapped(KorrektorError)
+}
+
+private struct SystemLanguageModelClient: ProofreadingClient {
+    let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+
+    var contextSize: Int { model.contextSize }
+
+    func supportsLocale(_ locale: Locale) -> Bool {
+        SystemLanguageModel.default.supportsLocale(locale)
     }
 
-    private func map(_ error: Error) -> KorrektorError {
-        if let korrektorError = error as? KorrektorError { return korrektorError }
-        guard let languageModelError = error as? LanguageModelError else {
-            if let localized = error as? LocalizedError, let description = localized.errorDescription {
-                return .failed(description)
-            }
-            return .failed(error.localizedDescription)
+    func tokenCount(for text: String) async -> Int {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        if let exact = try? await model.tokenCount(for: text) {
+            return exact
         }
+        return max(1, text.count / 4)
+    }
 
+    func respond(to prompt: String, instructions: String) async throws -> String {
+        do {
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            return try await session.respond(to: prompt).content
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as KorrektorError {
+            throw ModelFailure.mapped(error)
+        } catch let languageModelError as LanguageModelError {
+            if case .contextSizeExceeded = languageModelError {
+                throw ModelFailure.contextSizeExceeded
+            }
+            throw ModelFailure.mapped(Self.map(languageModelError))
+        } catch {
+            if let localized = error as? LocalizedError, let description = localized.errorDescription {
+                throw ModelFailure.mapped(.failed(description))
+            }
+            throw ModelFailure.mapped(.failed(error.localizedDescription))
+        }
+    }
+
+    private static func map(_ languageModelError: LanguageModelError) -> KorrektorError {
         switch languageModelError {
         case .contextSizeExceeded:
             return .contextOverflow
@@ -397,21 +537,5 @@ extension Proofreader {
         default:
             return .failed(languageModelError.localizedDescription)
         }
-    }
-}
-
-// MARK: - Token counting
-
-/// Exact counts from the model's own tokenizer, with a character-based estimate
-/// as a fallback so a tokenizer hiccup never blocks the correction.
-struct TokenCounter: Sendable {
-    let model: SystemLanguageModel
-
-    func count(_ text: String) async -> Int {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
-        if let exact = try? await model.tokenCount(for: text) {
-            return exact
-        }
-        return max(1, text.count / 4)
     }
 }

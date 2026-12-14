@@ -20,7 +20,7 @@ implementation detail: the texts are unpublished editorial material.
 
 ```bash
 make            # CLI (release) + app bundle → build/Korrektor.app
-make test       # 27 tests, no model needed, ~0.01 s
+make test       # 50 tests, no model needed, ~0.01 s
 make live-test  # one test against the real model (needs Apple Intelligence)
 make install    # → ~/.local/bin/korrektor and ~/Applications/Korrektor.app
 ```
@@ -31,7 +31,7 @@ SwiftUI macros need the **full Xcode toolchain**; the Makefile and `Scripts/buil
 ## Layout
 
 ```
-Sources/KorrektorCore/   Proofreader, TextSplitter, Diff, DocumentLanguage, Hotkey, SelectionCorrection, Clipboard, Prompts
+Sources/KorrektorCore/   Proofreader, TextSplitter, ProtectedText, ResponseCleanup, Diff, DocumentLanguage, Hotkey, SelectionCorrection, Clipboard, Prompts
 Sources/korrektor/       CLI: argument parsing, input/output, exit codes
 Sources/KorrektorUI/     SwiftUI window, settings, menu bar item, HUD, Carbon shortcut
 Tests/                   Core tests (no model)
@@ -70,6 +70,13 @@ Keep the windows/CLI thin: behaviour belongs behind those two.
 6. **Never touch password fields.** `SelectionCorrector` refuses `AXSecureTextField`, and the ⌘C/⌘V
    fallback is off by default and only runs inside a known text role — it can copy more than the
    selection otherwise (a password ended up on the clipboard once during testing).
+7. **Never write into a selection that moved.** A correction takes seconds; `SelectionCorrector`
+   re-reads the focused element, its app and the selected range/text before writing, and puts the
+   result on the clipboard instead if anything changed. Without it, the ⌘V fallback pasted into
+   whatever app was frontmost by then.
+8. **Protected spans are restored, not trusted to the prompt.** URLs, e-mail addresses and code go to
+   the model as `⟦n⟧` tokens (`ProtectedText`). A lost or invented token means the answer is
+   discarded for that paragraph — never "repair" it by guessing where the span went.
 
 ## Conventions
 
@@ -79,7 +86,8 @@ Keep the windows/CLI thin: behaviour belongs behind those two.
 - The version string exists twice — `KorrektorCommand.version` and `VERSION` in
   `Scripts/build-app.sh`. Bump both.
 - Tests must not touch the network, the model, or other apps' UI. Model-backed checks go behind
-  `KORREKTOR_LIVE=1`.
+  `KORREKTOR_LIVE=1`; pipeline behaviour is tested with the internal `Proofreader(options:client:)`
+  and a mock `ProofreadingClient`.
 
 ## Model facts (verified on this machine)
 
